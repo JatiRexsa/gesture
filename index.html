@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gesture Effects</title>
+<style>
+  body { margin:0; background:#111; color:#fff; font-family:sans-serif; text-align:center; }
+  canvas { width:100%; max-height:80vh; object-fit:contain; display:block; background:#000; }
+  button { font-size:18px; padding:12px 24px; margin:10px 4px; border:0; border-radius:8px; background:#e91e63; color:#fff; }
+  #status { padding:8px 16px; margin:0; }
+</style>
+</head>
+<body>
+<canvas id="c" width="640" height="480"></canvas>
+<p id="status">Tekan "Mulai Kamera". Butuh internet.</p>
+<button id="start">Mulai Kamera</button>
+<button id="switch">Ganti Kamera</button>
+<video id="v" playsinline muted style="display:none"></video>
+
+<script type="module">
+const VERSION = "0.10.14";
+const CDN = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@" + VERSION;
+const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task";
+
+const HAND_CONNECTIONS = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+
+const video = document.getElementById("v");
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+const input = document.createElement("canvas");   // gambar bersih (mirror) untuk deteksi
+const ictx = input.getContext("2d");
+const statusEl = document.getElementById("status");
+const startBtn = document.getElementById("start");
+const switchBtn = document.getElementById("switch");
+
+let landmarker = null, stream = null, facing = "user", running = false, busy = false;
+let history = [], rainDrops = [], hearts = [], lastVideoTime = -1;
+
+// ---------- Deteksi gestur ----------
+const px = (lm, i, w, h) => [lm[i].x * w, lm[i].y * h];
+const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+const fingerExtended = (lm, tip, pip, w, h) => {
+  const wrist = px(lm, 0, w, h);
+  return dist(px(lm, tip, w, h), wrist) > dist(px(lm, pip, w, h), wrist) * 1.05;
+};
+function handState(lm, w, h) {
+  const pinkyMcp = px(lm, 17, w, h);
+  return {
+    thumb: dist(px(lm, 4, w, h), pinkyMcp) > dist(px(lm, 3, w, h), pinkyMcp) * 1.05,
+    index: fingerExtended(lm, 8, 6, w, h),
+    middle: fingerExtended(lm, 12, 10, w, h),
+    ring: fingerExtended(lm, 16, 14, w, h),
+    pinky: fingerExtended(lm, 20, 18, w, h),
+  };
+}
+const handSize = (lm, w, h) => dist(px(lm, 0, w, h), px(lm, 9, w, h));
+function isThumbsDown(lm, w, h) {
+  const s = handState(lm, w, h);
+  const folded = !(s.index || s.middle || s.ring || s.pinky);
+  const lowest = Math.max(...[0,5,9,13,17].map(i => px(lm, i, w, h)[1]));
+  return s.thumb && folded && px(lm, 4, w, h)[1] > lowest;
+}
+function isRock(lm, w, h) {
+  const s = handState(lm, w, h);
+  return s.index && s.pinky && !s.middle && !s.ring;
+}
+function isFingerHeart(lm, w, h) {
+  const s = handState(lm, w, h);
+  const close = dist(px(lm, 4, w, h), px(lm, 8, w, h)) < handSize(lm, w, h) * 0.35;
+  return close && !(s.middle || s.ring || s.pinky);
+}
+function isTwoHandHeart(hands, w, h) {
+  if (hands.length < 2) return false;
+  const [a, b] = hands;
+  const hs = (handSize(a, w, h) + handSize(b, w, h)) / 2;
+  const above = lm => px(lm, 8, w, h)[1] < px(lm, 4, w, h)[1];
+  return dist(px(a, 4, w, h), px(b, 4, w, h)) < hs * 0.9 &&
+         dist(px(a, 8, w, h), px(b, 8, w, h)) < hs * 0.9 && above(a) && above(b);
+}
+function detectGesture(hands, w, h) {
+  if (!hands.length) return null;
+  if (hands.some(lm => isRock(lm, w, h))) return "disco";
+  if (hands.some(lm => isThumbsDown(lm, w, h))) return "rain";
+  if (isTwoHandHeart(hands, w, h)) return "love";
+  if (hands.some(lm => isFingerHeart(lm, w, h))) return "love";
+  return null;
+}
+
+// ---------- Efek ----------
+const rand = (a, b) => a + Math.random() * (b - a);
+const randInt = (a, b) => Math.floor(rand(a, b + 1));
+function circle(x, y, r, color) {
+  ctx.fillStyle = color; ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+}
+function tint(color, alpha, w, h) {
+  ctx.save(); ctx.globalAlpha = alpha; ctx.fillStyle = color; ctx.fillRect(0, 0, w, h); ctx.restore();
+}
+function effectRain(w, h) {
+  tint("rgb(20,40,80)", 0.3, w, h);
+  for (let i = 0; i < 15; i++)
+    rainDrops.push({ x: randInt(0, w), y: randInt(-h / 4, 0), speed: randInt(18, 35), len: randInt(15, 32) });
+  ctx.strokeStyle = "rgb(160,210,255)"; ctx.lineWidth = 2; ctx.beginPath();
+  for (const d of rainDrops) {
+    d.y += d.speed; d.x -= 3;
+    ctx.moveTo(d.x, d.y); ctx.lineTo(d.x + 3, d.y + d.len);
+  }
+  ctx.stroke();
+  rainDrops = rainDrops.filter(d => d.y < h + 40);
+}
+function drawHeart(cx, cy, size, color) {
+  ctx.fillStyle = color; ctx.beginPath();
+  for (let i = 0; i < 40; i++) {
+    const t = i / 39 * Math.PI * 2;
+    const x = 16 * Math.sin(t) ** 3;
+    const y = 13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t);
+    ctx.lineTo(cx + x * size / 16, cy - y * size / 16);
+  }
+  ctx.fill();
+}
+function effectLove(w, h) {
+  tint("rgb(255,60,120)", 0.15, w, h);
+  const colors = ["rgb(255,80,120)", "rgb(255,105,180)", "rgb(255,20,147)", "rgb(255,130,200)"];
+  for (let i = 0; i < 2; i++)
+    hearts.push({ x: randInt(0, w), y: h + 30, size: randInt(18, 50), speed: rand(2.5, 6),
+                  phase: rand(0, 6.28), color: colors[randInt(0, 3)] });
+  const now = Date.now() / 1000;
+  ctx.save(); ctx.globalAlpha = 0.8;
+  for (const ht of hearts) {
+    ht.y -= ht.speed;
+    drawHeart(ht.x + Math.sin(now * 3 + ht.phase) * 20, ht.y, ht.size, ht.color);
+  }
+  ctx.restore();
+  hearts = hearts.filter(ht => ht.y > -60);
+}
+function effectDisco(w, h) {
+  const t = Date.now() / 1000;
+  const hue = (t * 1.5 % 1) * 360;
+  const beat = Math.sin(t * 22) > 0;
+  tint(`hsl(${hue},100%,50%)`, beat ? 0.45 : 0.2, w, h);
+  ctx.save(); ctx.globalCompositeOperation = "lighter"; ctx.globalAlpha = 0.35;
+  for (let i = 0; i < 6; i++) {
+    const x0 = w * (i + 0.5) / 6, x1 = x0 + Math.sin(t * 4 + i) * w * 0.25;
+    ctx.fillStyle = `hsl(${(hue + i * 60) % 360},100%,50%)`;
+    ctx.beginPath(); ctx.moveTo(x0, 0); ctx.lineTo(x1 - 70, h); ctx.lineTo(x1 + 70, h); ctx.fill();
+  }
+  ctx.restore();
+  for (let i = 0; i < 25; i++) circle(randInt(0, w), randInt(0, h), randInt(2, 6), "#fff");
+  circle(w / 2, 40, 30, "rgb(230,230,230)");
+  for (let i = 0; i < 8; i++) {
+    const a = rand(0, 6.28), r = randInt(0, 24);
+    circle(w / 2 + Math.cos(a) * r, 40 + Math.sin(a) * r, 3, `hsl(${randInt(0, 359)},100%,60%)`);
+  }
+}
+const EFFECTS = { rain: effectRain, love: effectLove, disco: effectDisco };
+const LABELS = { rain: "Jempol ke bawah -> HUJAN", love: "Love -> LOVE", disco: "Rock -> DISKO" };
+
+function drawHand(lm, w, h) {
+  ctx.strokeStyle = "#0f0"; ctx.lineWidth = 2; ctx.beginPath();
+  for (const [a, b] of HAND_CONNECTIONS) { ctx.moveTo(...px(lm, a, w, h)); ctx.lineTo(...px(lm, b, w, h)); }
+  ctx.stroke();
+  lm.forEach((_, i) => circle(...px(lm, i, w, h), 4, "#f00"));
+}
+
+// ---------- Loop utama ----------
+function loop() {
+  if (!running) return;
+  requestAnimationFrame(loop);
+  if (video.readyState < 2 || video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+
+  const w = video.videoWidth, h = video.videoHeight;
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = input.width = w; canvas.height = input.height = h;
+  } else if (input.width !== w) { input.width = w; input.height = h; }
+
+  ictx.save();
+  if (facing === "user") { ictx.translate(w, 0); ictx.scale(-1, 1); }
+  ictx.drawImage(video, 0, 0, w, h);
+  ictx.restore();
+
+  const hands = landmarker.detectForVideo(input, performance.now()).landmarks || [];
+  history.push(detectGesture(hands, w, h));
+  if (history.length > 6) history.shift();
+  const stable = Object.keys(EFFECTS).find(g => history.filter(x => x === g).length >= 4);
+
+  ctx.drawImage(input, 0, 0);
+  if (stable) EFFECTS[stable](w, h);
+  else { rainDrops = []; hearts = []; }
+  hands.forEach(lm => drawHand(lm, w, h));
+  statusEl.textContent = LABELS[stable] || "Tunjukkan gestur: jempol bawah / love / rock";
+}
+
+async function openCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: facing, width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+  video.srcObject = stream;
+  await video.play();
+}
+async function loadModel() {
+  const { FilesetResolver, HandLandmarker } = await import(CDN + "/vision_bundle.mjs");
+  const files = await FilesetResolver.forVisionTasks(CDN + "/wasm");
+  return HandLandmarker.createFromOptions(files, {
+    baseOptions: { modelAssetPath: MODEL_URL }, runningMode: "VIDEO", numHands: 2,
+    minHandDetectionConfidence: 0.6, minTrackingConfidence: 0.6 });
+}
+async function start() {
+  if (busy) return;
+  if (!navigator.mediaDevices?.getUserMedia) {
+    statusEl.textContent = "Kamera tidak tersedia di sini. Buka file ini di Chrome lewat alamat https.";
+    return;
+  }
+  busy = true;
+  try {
+    statusEl.textContent = "Membuka kamera...";
+    await openCamera();
+    if (!landmarker) { statusEl.textContent = "Mengunduh model, tunggu sebentar..."; landmarker = await loadModel(); }
+    history = [];
+    if (!running) { running = true; loop(); }
+    startBtn.style.display = "none";
+  } catch (e) {
+    statusEl.textContent = "Gagal: " + e.name + " - " + e.message;
+  }
+  busy = false;
+}
+startBtn.onclick = start;
+switchBtn.onclick = () => { facing = facing === "user" ? "environment" : "user"; start(); };
+</script>
+</body>
+</html>
